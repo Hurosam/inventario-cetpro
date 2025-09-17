@@ -1,13 +1,11 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
 import AgregarBienForm from './AgregarBienForm';
 import ListaBienes from './ListaBienes';
 import Modal from './Modal';
 import * as XLSX from 'xlsx';
 
 function Dashboard() {
-    const { currentUser, logout } = useAuth();
     const [bienes, setBienes] = useState(null);
     const [isLoading, setIsLoading] = useState(true);
     const [error, setError] = useState('');
@@ -46,14 +44,6 @@ function Dashboard() {
         }
     }, []);
 
-    const handleLogout = async () => {
-        try {
-            await logout();
-        } catch (error) {
-            console.error("Error al cerrar sesión", error);
-        }
-    };
-    
     const abrirModalParaCrear = () => {
         setBienAEditar(null);
         setIsModalOpen(true);
@@ -76,13 +66,12 @@ function Dashboard() {
         try {
             const response = await fetch(url, {
                 method,
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(formData),
+                body: formData,
             });
 
-            const result = await response.json();
             if (!response.ok) {
-                throw new Error(result.message || 'Error al procesar la solicitud.');
+                const errorData = await response.json();
+                throw new Error(errorData.message || 'Error al procesar la solicitud.');
             }
 
             fetchBienes();
@@ -90,7 +79,8 @@ function Dashboard() {
             cerrarModal();
         } catch (err) {
             console.error("Error al guardar el bien:", err);
-            throw err; 
+            alert(`Error: ${err.message}`); // Mostrar alerta de error al usuario
+            // No lanzamos el error para que la modal no se quede en estado de carga
         }
     };
 
@@ -204,7 +194,6 @@ function Dashboard() {
             ubiFiltradas = ubiFiltradas.filter(b => b.piso === filtroPiso);
         }
         const unicas = new Set(ubiFiltradas.map(b => b.ubicacionAsignada).filter(Boolean));
-        // Primero ordenamos y LUEGO añadimos 'Todas' al principio
         return ['Todas', ...Array.from(unicas).sort()];
     }, [bienes, filtroPiso]);
 
@@ -239,21 +228,19 @@ function Dashboard() {
     return (
         <div className="min-h-screen bg-gray-100 dark:bg-gray-900 dark:text-gray-200">
             <header className="bg-white dark:bg-gray-800 shadow-sm">
-                <div className="max-w-screen-xl mx-auto py-4 px-4 sm:px-6 lg:px-8 flex justify-between items-center">
+                <div className="max-w-screen-2xl mx-auto py-4 px-4 sm:px-6 lg:px-8 flex justify-between items-center">
                     <h1 className="text-xl font-semibold text-gray-900 dark:text-gray-100">Panel de Inventario</h1>
                     <div className="flex items-center space-x-4">
                         <button onClick={toggleDarkMode} className="px-3 py-2 text-sm rounded-md bg-gray-200 dark:bg-gray-700">
                             {isDarkMode ? 'Modo Claro' : 'Modo Oscuro'}
                         </button>
                         <Link to="/gestion" className="px-4 py-2 text-sm font-medium text-white bg-gray-700 rounded-md hover:bg-gray-800">Gestionar</Link>
-                        <span className="text-sm text-gray-600 dark:text-gray-300">{currentUser && currentUser.email}</span>
-                        <button onClick={handleLogout} className="px-4 py-2 text-sm font-medium text-white bg-red-600 rounded-md hover:bg-red-700">Cerrar Sesión</button>
                     </div>
                 </div>
             </header>
             
             <main className="py-8">
-                <div className="max-w-screen-xl mx-auto sm:px-6 lg:px-8">
+                <div className="max-w-screen-2xl mx-auto sm:px-6 lg:px-8">
                     <div className="bg-white dark:bg-gray-800 shadow-sm rounded-lg p-6">
                         <div className="flex flex-col md:flex-row justify-between items-center mb-4 gap-4">
                             <h2 className="text-2xl font-bold text-gray-800 dark:text-gray-100">Listado de Bienes</h2>
@@ -262,7 +249,7 @@ function Dashboard() {
                                     {pisosUnicos.map(p => <option key={p} value={p}>{p === 'Todos' ? 'Todos los Pisos' : p}</option>)}
                                 </select>
                                 <select value={filtroUbicacion} onChange={(e) => setFiltroUbicacion(e.target.value)} className="px-3 py-2 border rounded-md text-sm bg-white dark:bg-gray-700 dark:border-gray-600">
-                                    {ubicacionesFiltradas.map(u => <option key={u} value={u}>{u}</option>)}
+                                    {ubicacionesFiltradas.map(u => <option key={u} value={u}>{u === 'Todas' ? 'Todas las Ubicaciones' : u}</option>)}
                                 </select>
                                 <select value={filtroTipo} onChange={(e) => setFiltroTipo(e.target.value)} className="px-3 py-2 border rounded-md text-sm bg-white dark:bg-gray-700 dark:border-gray-600">
                                     <option value="Todos">Todos los Tipos</option>

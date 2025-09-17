@@ -1,384 +1,482 @@
 const express = require('express');
 const cors = require('cors');
-const admin = require('firebase-admin');
-const PDFDocument = require('pdfkit');
+const mysql = require('mysql2/promise');
+const { PDFDocument, rgb, StandardFonts } = require('pdf-lib');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
 
-// --- INICIALIZACIÓN DE FIREBASE ADMIN ---
-try {
-    const serviceAccount = require('./serviceAccountKey.json');
-    admin.initializeApp({
-      credential: admin.credential.cert(serviceAccount)
-    });
-    console.log("✅ Conexión con Firebase Admin establecida correctamente.");
-} catch (error) {
-    console.error("❌ ERROR: No se pudo inicializar Firebase Admin.", error);
-    console.error("Asegúrate de que el archivo 'serviceAccountKey.json' existe en la carpeta 'backend'.");
-    console.error(error);
-    process.exit(1);
-}
-
-const db = admin.firestore();
+const dbConfig = { host: 'localhost', user: 'root', password: '', database: 'inventario_cetpro_local' };
 const app = express();
 const port = 3001;
 
 app.use(express.json({ limit: '10mb' }));
 app.use(cors());
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
-// --- COLECCIONES DE FIRESTORE ---
-const bienesCollection = db.collection('bienes');
-const ubicacionesCollection = db.collection('ubicaciones');
-const responsablesCollection = db.collection('responsables');
-const contadoresCollection = db.collection('contadores');
-const pisosCollection = db.collection('pisos');
+const storage = multer.diskStorage({
+    destination: (req, file, cb) => { cb(null, 'uploads/'); },
+    filename: (req, file, cb) => {
+        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+        cb(null, file.fieldname + '-' + uniqueSuffix + path.extname(file.originalname));
+    }
+});
+const upload = multer({ storage: storage });
+
+const getConnection = () => mysql.createConnection(dbConfig);
 
 // =================================================================
 // --- API PARA BIENES (/api/bienes) ---
 // =================================================================
 
-// FUNCIÓN DE AYUDA (DRY) para buscar IDs a partir de nombres
-const obtenerIdsDesdeNombres = async (datos) => {
-    let ubicacionId = null;
-    let responsableId = null;
-
-    if (datos.ubicacionAsignada) {
-        const ubiSnapshot = await ubicacionesCollection.where('nombre', '==', datos.ubicacionAsignada).limit(1).get();
-        if (!ubiSnapshot.empty) ubicacionId = ubiSnapshot.docs[0].id;
-    }
-    if (datos.usuarioResponsable) {
-        const respSnapshot = await responsablesCollection.where('nombre', '==', datos.usuarioResponsable).limit(1).get();
-        if (!respSnapshot.empty) responsableId = respSnapshot.docs[0].id;
-    }
-    return { ubicacionId, responsableId };
-};
-
-// GET /api/bienes - Obtener todos los bienes (CON DATOS POBLADOS)
 app.get('/api/bienes', async (req, res) => {
+    let connection;
     try {
-        const [bienesSnapshot, ubicacionesSnapshot, responsablesSnapshot, pisosSnapshot] = await Promise.all([
-            bienesCollection.orderBy('fechaRegistro', 'desc').get(),
-            ubicacionesCollection.get(),
-            responsablesCollection.get(),
-            pisosCollection.get()
-        ]);
-
-        const ubicacionesMap = new Map(ubicacionesSnapshot.docs.map(doc => [doc.id, doc.data()]));
-        const responsablesMap = new Map(responsablesSnapshot.docs.map(doc => [doc.id, doc.data().nombre]));
-        const pisosMap = new Map(pisosSnapshot.docs.map(doc => [doc.id, doc.data().nombre]));
-
-        const bienesLista = bienesSnapshot.docs.map(doc => {
-            const bienData = doc.data();
-            const ubicacionData = ubicacionesMap.get(bienData.ubicacionId);
-            
-            return {
-                id: doc.id,
-                ...bienData,
-                ubicacionAsignada: ubicacionData?.nombre || bienData.ubicacionAsignada || '',
-                piso: ubicacionData ? pisosMap.get(ubicacionData.pisoId) : '',
-                usuarioResponsable: responsablesMap.get(bienData.responsableId) || bienData.usuarioResponsable || ''
-            };
-        });
-        res.status(200).json(bienesLista);
-    } catch (error) {
-        console.error("Error al obtener los bienes:", error);
-        res.status(500).json({ message: "Error en el servidor al obtener los bienes." });
-    }
+        connection = await getConnection();
+        const [rows] = await connection.execute(`SELECT b.*, p.nombre AS piso, u.nombre AS ubicacionAsignada, r.nombre AS usuarioResponsable FROM bienes b LEFT JOIN ubicaciones u ON b.ubicacionId = u.id LEFT JOIN pisos p ON u.pisoId = p.id LEFT JOIN responsables r ON b.responsableId = r.id ORDER BY b.id DESC`);
+        res.status(200).json(rows);
+    } catch (error) { console.error("Error al obtener bienes:", error); res.status(500).json({ message: "Error al obtener bienes" }); }
+    finally { if (connection) connection.end(); }
 });
 
-// POST /api/bienes - Crear un nuevo bien (CON REFERENCIAS)
-app.post('/api/bienes', async (req, res) => {
+app.post('/api/bienes', upload.single('imagen'), async (req, res) => {
+    let connection;
     try {
-        const datosBien = req.body;
-        if (!datosBien || !datosBien.denominacion) {
-            return res.status(400).json({ message: "La denominación es un campo requerido." });
-        }
+        connection = await getConnection();
+        await connection.beginTransaction();
         
-        const contadorRef = contadoresCollection.doc('inventario');
-        const { ubicacionId, responsableId } = await obtenerIdsDesdeNombres(datosBien);
+        const [contadorRows] = await connection.execute("SELECT ultimoValor FROM contadores WHERE nombre = 'nOrdenBienes' FOR UPDATE");
+        const nOrden = contadorRows[0].ultimoValor + 1;
         
-        let proximoNOrden;
-        await db.runTransaction(async (transaction) => {
-            const contadorDoc = await transaction.get(contadorRef);
-            proximoNOrden = (contadorDoc.exists ? contadorDoc.data().ultimoNOrden : 0) + 1;
-            transaction.set(contadorRef, { ultimoNOrden: proximoNOrden }, { merge: true });
-        });
+        const { ubicacionAsignada, usuarioResponsable, ...datosBien } = req.body;
+        const [ubiRows] = await connection.execute('SELECT id FROM ubicaciones WHERE nombre = ?', [ubicacionAsignada]);
+        const [respRows] = await connection.execute('SELECT id FROM responsables WHERE nombre = ?', [usuarioResponsable]);
+        const ubicacionId = ubiRows[0]?.id || null;
+        const responsableId = respRows[0]?.id || null;
+        const imageUrl = req.file ? req.file.filename : null;
+
+        const query = `INSERT INTO bienes (nOrden, tipo, denominacion, codigoPatrimonial, codigoInterno, marca, modelo, serie, cantidad, color, dimensiones, situacion, estadoConservacion, otrosDetalles, imageUrl, ubicacionId, responsableId) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+        const [result] = await connection.execute(query, [ nOrden, datosBien.tipo, datosBien.denominacion, datosBien.codigoPatrimonial, datosBien.codigoInterno, datosBien.marca, datosBien.modelo, datosBien.serie, datosBien.cantidad, datosBien.color, datosBien.dimensiones, datosBien.situacion, datosBien.estadoConservacion, datosBien.otrosDetalles, imageUrl, ubicacionId, responsableId ]);
         
-        const nuevoBien = {
-            ...datosBien,
-            nOrden: proximoNOrden,
-            fechaRegistro: admin.firestore.FieldValue.serverTimestamp(),
-            ubicacionId: ubicacionId || null,
-            responsableId: responsableId || null
-        };
-        const docRef = await bienesCollection.add(nuevoBien);
-        const bienAgregadoSnapshot = await docRef.get();
-        
-        const ubicacionData = ubicacionId ? (await ubicacionesCollection.doc(ubicacionId).get()).data() : null;
-        const pisoData = ubicacionData?.pisoId ? (await pisosCollection.doc(ubicacionData.pisoId).get()).data() : null;
-        const responsableData = responsableId ? (await responsablesCollection.doc(responsableId).get()).data() : null;
-        
-        res.status(201).json({ 
-            id: docRef.id, 
-            ...bienAgregadoSnapshot.data(),
-            ubicacionAsignada: ubicacionData?.nombre || datosBien.ubicacionAsignada,
-            piso: pisoData?.nombre || '',
-            usuarioResponsable: responsableData?.nombre || datosBien.usuarioResponsable
-        });
+        await connection.execute("UPDATE contadores SET ultimoValor = ? WHERE nombre = 'nOrdenBienes'", [nOrden]);
+        await connection.commit();
+
+        const [newBien] = await connection.execute('SELECT b.*, u.nombre AS ubicacionAsignada, r.nombre AS usuarioResponsable, p.nombre AS piso FROM bienes b LEFT JOIN ubicaciones u ON b.ubicacionId = u.id LEFT JOIN responsables r ON b.responsableId = r.id LEFT JOIN pisos p ON u.pisoId = p.id WHERE b.id = ?', [result.insertId]);
+        res.status(201).json(newBien[0]);
     } catch (error) {
-        console.error("Error al agregar el bien:", error);
-        res.status(500).json({ message: "Error en el servidor al agregar el bien." });
-    }
+        if (connection) await connection.rollback();
+        console.error("Error al agregar el bien:", error); res.status(500).json({ message: "Error al agregar el bien" });
+    } finally { if (connection) connection.end(); }
 });
 
-// PUT /api/bienes/:id - Actualizar un bien (CON REFERENCIAS)
-app.put('/api/bienes/:id', async (req, res) => {
+app.put('/api/bienes/:id', upload.single('imagen'), async (req, res) => {
+    let connection;
     try {
         const { id } = req.params;
         const datosActualizados = req.body;
-        delete datosActualizados.id;
+        connection = await getConnection();
+        
+        const [ubiRows] = await connection.execute('SELECT id FROM ubicaciones WHERE nombre = ?', [datosActualizados.ubicacionAsignada]);
+        const [respRows] = await connection.execute('SELECT id FROM responsables WHERE nombre = ?', [datosActualizados.usuarioResponsable]);
+        const ubicacionId = ubiRows.length > 0 ? ubiRows[0].id : null;
+        const responsableId = respRows.length > 0 ? respRows[0].id : null;
 
-        const { ubicacionId, responsableId } = await obtenerIdsDesdeNombres(datosActualizados);
-        const datosParaGuardar = {
-            ...datosActualizados,
-            ubicacionId: ubicacionId || null,
-            responsableId: responsableId || null
-        };
-        
-        const docRef = bienesCollection.doc(id);
-        await docRef.update(datosParaGuardar);
-        
-        const bienActualizadoSnapshot = await docRef.get();
-        
-        const ubicacionData = ubicacionId ? (await ubicacionesCollection.doc(ubicacionId).get()).data() : null;
-        const pisoData = ubicacionData?.pisoId ? (await pisosCollection.doc(ubicacionData.pisoId).get()).data() : null;
-        const responsableData = responsableId ? (await responsablesCollection.doc(responsableId).get()).data() : null;
+        const [oldBienResult] = await connection.execute('SELECT imageUrl FROM bienes WHERE id = ?', [id]);
+        const oldImageUrl = oldBienResult[0]?.imageUrl;
+        let newImageUrl = oldImageUrl; // Por defecto, mantenemos la imagen antigua
 
-        res.status(200).json({ 
-            id: docRef.id, 
-            ...bienActualizadoSnapshot.data(),
-            ubicacionAsignada: ubicacionData?.nombre || datosActualizados.ubicacionAsignada,
-            piso: pisoData?.nombre || '',
-            usuarioResponsable: responsableData?.nombre || datosActualizados.usuarioResponsable
-        });
+        // Si se sube una nueva imagen O se pide borrar la existente
+        if (req.file || datosActualizados.imageUrl === 'DELETE') {
+            if (oldImageUrl) {
+                const oldImagePath = path.join(__dirname, 'uploads', oldImageUrl);
+                if (fs.existsSync(oldImagePath)) {
+                    fs.unlinkSync(oldImagePath); // Borramos la antigua
+                }
+            }
+            // Si se subió una nueva, asignamos el nuevo nombre. Si no, será null (porque se borró).
+            newImageUrl = req.file ? req.file.filename : null;
+        }
+
+        const query = `UPDATE bienes SET tipo = ?, denominacion = ?, codigoPatrimonial = ?, codigoInterno = ?, marca = ?, modelo = ?, serie = ?, cantidad = ?, color = ?, dimensiones = ?, situacion = ?, estadoConservacion = ?, otrosDetalles = ?, imageUrl = ?, ubicacionId = ?, responsableId = ? WHERE id = ?`;
+        const params = [
+            datosActualizados.tipo, datosActualizados.denominacion, datosActualizados.codigoPatrimonial,
+            datosActualizados.codigoInterno, datosActualizados.marca, datosActualizados.modelo,
+            datosActualizados.serie, datosActualizados.cantidad, datosActualizados.color,
+            datosActualizados.dimensiones, datosActualizados.situacion, datosActualizados.estadoConservacion,
+            datosActualizados.otrosDetalles, newImageUrl, ubicacionId, responsableId, id
+        ];
+        
+        await connection.execute(query, params);
+
+        const [updatedBien] = await connection.execute('SELECT b.*, u.nombre AS ubicacionAsignada, r.nombre AS usuarioResponsable, p.nombre AS piso FROM bienes b LEFT JOIN ubicaciones u ON b.ubicacionId = u.id LEFT JOIN responsables r ON b.responsableId = r.id LEFT JOIN pisos p ON u.pisoId = p.id WHERE b.id = ?', [id]);
+        res.status(200).json(updatedBien[0]);
     } catch (error) {
         console.error("Error al actualizar el bien:", error);
-        res.status(500).json({ message: "Error en el servidor al actualizar el bien." });
-    }
+        res.status(500).json({ message: "Error al actualizar el bien." });
+    } finally { if (connection) connection.end(); }
 });
 
-// DELETE /api/bienes/:id
 app.delete('/api/bienes/:id', async (req, res) => {
+    let connection;
     try {
-        await bienesCollection.doc(req.params.id).delete();
+        const { id } = req.params;
+        connection = await getConnection();
+        const [bien] = await connection.execute('SELECT imageUrl FROM bienes WHERE id = ?', [id]);
+        if (bien.length > 0 && bien[0].imageUrl) {
+            const imagePath = path.join(__dirname, 'uploads', bien[0].imageUrl);
+             if (fs.existsSync(imagePath)) fs.unlinkSync(imagePath);
+        }
+        await connection.execute('DELETE FROM bienes WHERE id = ?', [id]);
         res.status(200).json({ message: "Bien eliminado con éxito." });
     } catch (error) {
+        console.error("Error al eliminar el bien:", error);
         res.status(500).json({ message: "Error en el servidor al eliminar el bien." });
-    }
+    } finally { if (connection) connection.end(); }
 });
 
 // POST /api/bienes/bulk-upload
 app.post('/api/bienes/bulk-upload', async (req, res) => {
+    let connection;
     try {
+        connection = await getConnection();
+        await connection.beginTransaction();
+
         const bienes = req.body;
         if (!Array.isArray(bienes) || bienes.length === 0) {
             return res.status(400).json({ message: "No se proporcionaron datos válidos." });
         }
-        const batch = db.batch();
-        const contadorRef = contadoresCollection.doc('inventario');
-        const contadorDoc = await contadorRef.get();
-        let proximoNOrden = contadorDoc.exists ? contadorDoc.data().ultimoNOrden + 1 : 1;
-        const todasUbicaciones = await ubicacionesCollection.get();
-        const todosResponsables = await responsablesCollection.get();
-        const ubiMap = new Map(todasUbicaciones.docs.map(doc => [doc.data().nombre, doc.id]));
-        const respMap = new Map(todosResponsables.docs.map(doc => [doc.data().nombre, doc.id]));
 
-        bienes.forEach(bien => {
-            if (!bien.denominacion || !bien.tipo) return;
-            const docRef = bienesCollection.doc();
-            let nOrdenFinal = bien.nOrden || proximoNOrden++;
-            const nuevoBien = {
-                ...bien,
+        const [contadorRows] = await connection.execute("SELECT ultimoValor FROM contadores WHERE nombre = 'nOrdenBienes' FOR UPDATE");
+        let proximoNOrden = contadorRows[0].ultimoValor + 1;
+
+        const [ubiRows] = await connection.execute('SELECT id, nombre FROM ubicaciones');
+        const [respRows] = await connection.execute('SELECT id, nombre FROM responsables');
+        const ubiMap = new Map(ubiRows.map(u => [u.nombre, u.id]));
+        const respMap = new Map(respRows.map(r => [r.nombre, r.id]));
+        
+        // ✅ CAMBIO: Función para traducir el estado de conservación
+        const getEstadoCode = (estado) => {
+            const estadoLower = String(estado).toLowerCase();
+            if (estadoLower.startsWith('b')) return 'B';
+            if (estadoLower.startsWith('r')) return 'R';
+            if (estadoLower.startsWith('m')) return 'M';
+            return 'B'; // Valor por defecto si no coincide
+        };
+
+        for (const bien of bienes) {
+            if (!bien.denominacion || !bien.tipo) continue;
+            
+            const nOrdenFinal = bien.nOrden || proximoNOrden++;
+            
+            // ✅ CAMBIO: Limpiamos los datos y aplicamos la traducción del estado
+            const bienLimpio = {
                 nOrden: nOrdenFinal,
+                tipo: bien.tipo || null,
+                denominacion: bien.denominacion || null,
+                codigoPatrimonial: bien.codigoPatrimonial || null,
+                codigoInterno: bien.codigoInterno || null,
+                marca: bien.marca || null,
+                modelo: bien.modelo || null,
+                serie: bien.serie || null,
                 cantidad: Number(bien.cantidad) || 1,
-                fechaRegistro: admin.firestore.FieldValue.serverTimestamp(),
+                color: bien.color || null,
+                dimensiones: bien.dimensiones || null,
+                situacion: bien.situacion || null,
+                estadoConservacion: getEstadoCode(bien.estadoConservacion), // Usamos la función aquí
+                otrosDetalles: bien.otrosDetalles || null,
+                imageUrl: null,
                 ubicacionId: ubiMap.get(bien.ubicacionAsignada) || null,
                 responsableId: respMap.get(bien.usuarioResponsable) || null,
             };
-            batch.set(docRef, nuevoBien);
-        });
+            
+            const query = `INSERT INTO bienes (nOrden, tipo, denominacion, codigoPatrimonial, codigoInterno, marca, modelo, serie, cantidad, color, dimensiones, situacion, estadoConservacion, otrosDetalles, imageUrl, ubicacionId, responsableId) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+            await connection.execute(query, Object.values(bienLimpio));
+        }
         
-        batch.set(contadorRef, { ultimoNOrden: proximoNOrden - 1 }, { merge: true });
-        await batch.commit();
+        await connection.execute("UPDATE contadores SET ultimoValor = ? WHERE nombre = 'nOrdenBienes'", [proximoNOrden - 1]);
+        await connection.commit();
         res.status(201).json({ message: `${bienes.length} bienes han sido agregados con éxito.` });
+
     } catch (error) {
+        if(connection) await connection.rollback();
         console.error("Error en la carga masiva:", error);
         res.status(500).json({ message: "Ocurrió un error durante la carga masiva." });
+    } finally { 
+        if (connection) connection.end(); 
     }
 });
 
-// POST /api/bienes/bulk-delete
+
 app.post('/api/bienes/bulk-delete', async (req, res) => {
+    let connection;
     try {
+        connection = await getConnection();
         const { ids } = req.body;
+        
         if (!Array.isArray(ids) || ids.length === 0) {
             return res.status(400).json({ message: "Se requiere una lista de IDs." });
         }
-        const batch = db.batch();
-        ids.forEach(id => {
-            const docRef = bienesCollection.doc(id);
-            batch.delete(docRef);
+
+        // Validar que todos los IDs sean números
+        const validIds = ids.filter(id => Number.isInteger(Number(id)));
+        if (validIds.length !== ids.length) {
+            return res.status(400).json({ message: "Todos los IDs deben ser números válidos." });
+        }
+
+        // Crear placeholders para la consulta IN (?, ?, ?, ...)
+        const placeholders = validIds.map(() => '?').join(',');
+        
+        // Primero, obtenemos las imágenes asociadas a los bienes que vamos a eliminar
+        const selectQuery = `SELECT imageUrl FROM bienes WHERE id IN (${placeholders})`;
+        const [bienes] = await connection.execute(selectQuery, validIds);
+        
+        // Eliminar archivos de imagen del sistema de archivos
+        bienes.forEach(bien => {
+            if (bien.imageUrl) {
+                const imagePath = path.join(__dirname, 'uploads', bien.imageUrl);
+                if (fs.existsSync(imagePath)) {
+                    fs.unlinkSync(imagePath);
+                }
+            }
         });
-        await batch.commit();
-        res.status(200).json({ message: `${ids.length} bienes eliminados correctamente.` });
+
+        // Eliminar los bienes de la base de datos
+        const deleteQuery = `DELETE FROM bienes WHERE id IN (${placeholders})`;
+        const [result] = await connection.execute(deleteQuery, validIds);
+        
+        res.status(200).json({ 
+            message: `${result.affectedRows} bienes eliminados correctamente.`,
+            deletedCount: result.affectedRows
+        });
+        
     } catch (error) {
         console.error("Error en el borrado masivo:", error);
         res.status(500).json({ message: "Error en el servidor durante el borrado masivo." });
+    } finally { 
+        if (connection) connection.end(); 
     }
 });
 
-// GET /api/bienes/reporte
+
 app.get('/api/bienes/reporte', async (req, res) => {
+    let connection;
     try {
-        const snapshot = await bienesCollection.orderBy('denominacion', 'asc').get();
-        const bienes = [];
-        snapshot.forEach(doc => {
-            bienes.push({ id: doc.id, ...doc.data() });
+        connection = await getConnection();
+        const [bienes] = await connection.execute('SELECT b.*, p.nombre AS piso, u.nombre AS ubicacion, r.nombre AS responsable FROM bienes b LEFT JOIN ubicaciones u ON b.ubicacionId = u.id LEFT JOIN pisos p ON u.pisoId = p.id LEFT JOIN responsables r ON b.responsableId = r.id ORDER BY b.id ASC');
+        
+        // 1. Cargar el archivo PDF de la plantilla
+        const plantillaPath = path.join(__dirname, 'templates', 'plantilla_inventario.pdf');
+        const plantillaBytes = await fs.readFile(plantillaPath);
+        const pdfDoc = await PDFDocument.load(plantillaBytes);
+
+        // 2. Preparar fuentes y colores
+        const helveticaFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
+        const textColor = rgb(0, 0, 0); // Negro
+
+        // 3. Obtener la primera página del documento
+        const pages = pdfDoc.getPages();
+        const firstPage = pages[0];
+
+        // 4. Escribir los datos en la tabla (¡AQUÍ ESTÁ LA MAGIA!)
+        // Estos valores de 'x' e 'y' necesitarán ser ajustados
+        // para que coincidan EXACTAMENTE con tu plantilla.
+        let yPosition = 600; // Posición Y inicial (desde arriba de la página)
+        const xPositions = {
+            nOrden: 50,
+            denominacion: 100,
+            marca: 250,
+            modelo: 350,
+            serie: 450,
+            estado: 550,
+            observacion: 650,
+        };
+        const lineHeight = 20; // Espacio entre filas
+
+        bienes.forEach((bien, index) => {
+            // Si nos quedamos sin espacio, creamos una nueva página (lógica futura)
+            if (yPosition < 50) {
+                // Por ahora, solo nos detenemos para no salirnos de la página
+                return;
+            }
+            
+            firstPage.drawText(String(bien.nOrden || index + 1), {
+                x: xPositions.nOrden,
+                y: yPosition,
+                size: 8,
+                font: helveticaFont,
+                color: textColor,
+            });
+            firstPage.drawText(bien.denominacion || '-', {
+                x: xPositions.denominacion,
+                y: yPosition,
+                size: 8,
+                font: helveticaFont,
+                color: textColor,
+            });
+            firstPage.drawText(bien.marca || 'S/M', {
+                x: xPositions.marca,
+                y: yPosition,
+                size: 8,
+                font: helveticaFont,
+                color: textColor,
+            });
+            // ... y así sucesivamente para todas las demás columnas
+            // (modelo, serie, estadoConservacion, observacionLugar)
+
+            yPosition -= lineHeight; // Movemos la "pluma" hacia abajo para la siguiente fila
         });
+
+        // 5. Guardar el PDF modificado en la memoria
+        const pdfBytes = await pdfDoc.save();
+
+        // 6. Enviar el PDF al navegador
         res.setHeader('Content-Type', 'application/pdf');
-        res.setHeader('Content-Disposition', 'attachment; filename=reporte-inventario.pdf');
-        const doc = new PDFDocument({ margin: 50, size: 'A4' });
-        doc.pipe(res);
-        doc.fontSize(18).text('Reporte de Inventario - CETPRO KOTOSH', { align: 'center' });
-        doc.moveDown();
-        doc.fontSize(10).text(`Fecha de generación: ${new Date().toLocaleDateString('es-PE')}`, { align: 'right' });
-        doc.moveDown(2);
-        const tableTop = doc.y;
-        const itemX = 50, codigoX = 200, marcaX = 300, estadoX = 450;
-        doc.fontSize(10).font('Helvetica-Bold');
-        doc.text('Denominación', itemX, tableTop);
-        doc.text('Código', codigoX, tableTop);
-        doc.text('Marca', marcaX, tableTop);
-        doc.text('Estado', estadoX, tableTop);
-        doc.moveTo(itemX, doc.y).lineTo(550, doc.y).stroke();
-        doc.font('Helvetica');
-        doc.moveDown();
-        bienes.forEach(bien => {
-            const y = doc.y;
-            doc.fontSize(9).text(bien.denominacion || '-', itemX, y, { width: 140 });
-            doc.text(bien.codigoPatrimonial || 'S/C', codigoX, y);
-            doc.text(bien.marca || 'S/M', marcaX, y);
-            doc.text(bien.estadoConservacion || '-', estadoX, y);
-            doc.moveDown(1.5);
-        });
-        doc.end();
+        res.setHeader('Content-Disposition', 'attachment; filename=reporte-inventario-rellenado.pdf');
+        res.send(Buffer.from(pdfBytes));
+
     } catch (error) {
         console.error("Error al generar el reporte PDF:", error);
         res.status(500).send("Error al generar el reporte.");
+    } finally { 
+        if (connection) connection.end(); 
     }
 });
 
 
 // =================================================================
-// --- API COMPLETA PARA PISOS (/api/pisos) ---
+// --- APIs GENÉRICAS Y ESPECÍFICAS ---
 // =================================================================
-app.get('/api/pisos', async (req, res) => {
+
+const genericGet = (tableName) => async (req, res) => {
+    let connection;
     try {
-        const snapshot = await pisosCollection.orderBy('nombre').get();
-        const lista = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-        res.status(200).json(lista);
-    } catch (error) { res.status(500).json({ message: "Error al obtener pisos." }); }
-});
+        const allowedTables = ['pisos', 'ubicaciones', 'responsables'];
+        if (!allowedTables.includes(tableName)) return res.status(400).json({ message: "Tabla no válida." });
+        connection = await getConnection();
+        const [rows] = await connection.execute(`SELECT * FROM ${tableName} ORDER BY nombre ASC`);
+        res.status(200).json(rows);
+    } catch (error) { console.error(`Error al obtener ${tableName}:`, error); res.status(500).json({ message: `Error al obtener ${tableName}`}); }
+    finally { if (connection) connection.end(); }
+};
+
+const genericDelete = (tableName) => async (req, res) => {
+    let connection;
+    try {
+        const allowedTables = ['pisos', 'ubicaciones', 'responsables'];
+        if (!allowedTables.includes(tableName)) return res.status(400).json({ message: "Tabla no válida."});
+        connection = await getConnection();
+        await connection.execute(`DELETE FROM ${tableName} WHERE id = ?`, [req.params.id]);
+        res.status(200).json({ message: `${tableName.slice(0,-1)} eliminado con éxito`});
+    } catch (error) { console.error(`Error al eliminar ${tableName}:`, error); res.status(500).json({ message: `Error al eliminar ${tableName}`}); }
+    finally { if (connection) connection.end(); }
+};
+
+// === PISOS ===
+app.get('/api/pisos', genericGet('pisos'));
 app.post('/api/pisos', async (req, res) => {
+    let connection;
     try {
-        const nuevoPiso = { nombre: req.body.nombre };
-        const docRef = await pisosCollection.add(nuevoPiso);
-        res.status(201).json({ id: docRef.id, ...nuevoPiso });
-    } catch (error) { res.status(500).json({ message: "Error al crear piso." }); }
+        connection = await getConnection();
+        const { nombre } = req.body;
+        const [result] = await connection.execute('INSERT INTO pisos (nombre) VALUES (?)', [nombre]);
+        res.status(201).json({ id: result.insertId, nombre });
+    } catch(error) { console.error(error); res.status(500).json({ message: 'Error al crear piso' }); }
+    finally { if (connection) connection.end(); }
 });
 app.put('/api/pisos/:id', async (req, res) => {
+    let connection;
     try {
-        await pisosCollection.doc(req.params.id).update({ nombre: req.body.nombre });
-        res.status(200).json({ id: req.params.id, nombre: req.body.nombre });
-    } catch (error) { res.status(500).json({ message: "Error al actualizar piso." }); }
+        connection = await getConnection();
+        const { nombre } = req.body;
+        const { id } = req.params;
+        await connection.execute('UPDATE pisos SET nombre = ? WHERE id = ?', [nombre, id]);
+        res.status(200).json({ id: parseInt(id, 10), nombre });
+    } catch(error) { console.error(error); res.status(500).json({ message: 'Error al actualizar piso' }); }
+    finally { if (connection) connection.end(); }
 });
-app.delete('/api/pisos/:id', async (req, res) => {
-    try {
-        await pisosCollection.doc(req.params.id).delete();
-        res.status(200).json({ message: 'Piso eliminado.' });
-    } catch (error) { res.status(500).json({ message: "Error al eliminar piso." }); }
-});
+app.delete('/api/pisos/:id', genericDelete('pisos'));
 
-
-// =================================================================
-// --- API COMPLETA PARA UBICACIONES (/api/ubicaciones) ---
-// =================================================================
-app.get('/api/ubicaciones', async (req, res) => {
-    try {
-        const snapshot = await ubicacionesCollection.orderBy('nombre').get();
-        const lista = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-        res.status(200).json(lista);
-    } catch (error) { res.status(500).json({ message: "Error al obtener ubicaciones." }); }
-});
+// === UBICACIONES ===
+app.get('/api/ubicaciones', genericGet('ubicaciones'));
 app.post('/api/ubicaciones', async (req, res) => {
+    let connection;
     try {
-        const nuevaUbicacion = { 
-            nombre: req.body.nombre, 
-            descripcion: req.body.descripcion || '',
-            pisoId: req.body.pisoId || null
-        };
-        const docRef = await ubicacionesCollection.add(nuevaUbicacion);
-        res.status(201).json({ id: docRef.id, ...nuevaUbicacion });
-    } catch (error) { res.status(500).json({ message: "Error al crear ubicación." }); }
-});
-app.delete('/api/ubicaciones/:id', async (req, res) => {
-    try {
-        await ubicacionesCollection.doc(req.params.id).delete();
-        res.status(200).json({ message: 'Ubicación eliminada.' });
-    } catch (error) { res.status(500).json({ message: "Error al eliminar ubicación." }); }
+        connection = await getConnection();
+        const { nombre, descripcion, pisoId } = req.body;
+        // Validar que nombre no sea undefined o null
+        if (!nombre || nombre.trim() === '') {
+            return res.status(400).json({ message: 'El nombre es requerido' });
+        }
+        // Convertir pisoId vacío a null
+        const finalPisoId = (pisoId === '' || pisoId === undefined) ? null : pisoId;
+        const [result] = await connection.execute('INSERT INTO ubicaciones (nombre, descripcion, pisoId) VALUES (?, ?, ?)', [nombre, descripcion || null, finalPisoId]);
+        res.status(201).json({ id: result.insertId, nombre, descripcion: descripcion || null, pisoId: finalPisoId });
+    } catch(error) { 
+        console.error('Error al crear ubicación:', error); 
+        res.status(500).json({ message: 'Error al crear ubicación' }); 
+    }
+    finally { if (connection) connection.end(); }
 });
 app.put('/api/ubicaciones/:id', async (req, res) => {
+    let connection;
     try {
+        connection = await getConnection();
+        const { nombre, descripcion, pisoId } = req.body;
         const { id } = req.params;
-        const datosActualizados = { 
-            nombre: req.body.nombre, 
-            descripcion: req.body.descripcion || '',
-            pisoId: req.body.pisoId || null
-        };
-        await ubicacionesCollection.doc(id).update(datosActualizados);
-        res.status(200).json({ id, ...datosActualizados });
-    } catch (error) { res.status(500).json({ message: "Error al actualizar ubicación." }); }
+        // Validar que nombre no sea undefined o null
+        if (!nombre || nombre.trim() === '') {
+            return res.status(400).json({ message: 'El nombre es requerido' });
+        }
+        // Convertir pisoId vacío a null
+        const finalPisoId = (pisoId === '' || pisoId === undefined) ? null : pisoId;
+        await connection.execute('UPDATE ubicaciones SET nombre = ?, descripcion = ?, pisoId = ? WHERE id = ?', [nombre, descripcion || null, finalPisoId, id]);
+        res.status(200).json({ id: parseInt(id, 10), nombre, descripcion: descripcion || null, pisoId: finalPisoId });
+    } catch(error) { 
+        console.error('Error al actualizar ubicación:', error); 
+        res.status(500).json({ message: 'Error al actualizar ubicación' }); 
+    }
+    finally { if (connection) connection.end(); }
 });
+app.delete('/api/ubicaciones/:id', genericDelete('ubicaciones'));
 
-// =================================================================
-// --- API COMPLETA PARA RESPONSABLES (/api/responsables) ---
-// =================================================================
-app.get('/api/responsables', async (req, res) => {
-    try {
-        const snapshot = await responsablesCollection.orderBy('nombre').get();
-        const lista = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-        res.status(200).json(lista);
-    } catch (error) { res.status(500).json({ message: "Error al obtener responsables." }); }
-});
+// === RESPONSABLES ===
+app.get('/api/responsables', genericGet('responsables'));
 app.post('/api/responsables', async (req, res) => {
+    let connection;
     try {
-        const nuevoResponsable = { nombre: req.body.nombre, cargo: req.body.cargo || '' };
-        const docRef = await responsablesCollection.add(nuevoResponsable);
-        res.status(201).json({ id: docRef.id, ...nuevoResponsable });
-    } catch (error) { res.status(500).json({ message: "Error al crear responsable." }); }
-});
-app.delete('/api/responsables/:id', async (req, res) => {
-    try {
-        await responsablesCollection.doc(req.params.id).delete();
-        res.status(200).json({ message: 'Responsable eliminado.' });
-    } catch (error) { res.status(500).json({ message: "Error al eliminar responsable." }); }
+        connection = await getConnection();
+        const { nombre, cargo } = req.body;
+        // Validar que nombre no sea undefined o null
+        if (!nombre || nombre.trim() === '') {
+            return res.status(400).json({ message: 'El nombre es requerido' });
+        }
+        const [result] = await connection.execute('INSERT INTO responsables (nombre, cargo) VALUES (?, ?)', [nombre, cargo || null]);
+        res.status(201).json({ id: result.insertId, nombre, cargo: cargo || null });
+    } catch(error) { 
+        console.error('Error al crear responsable:', error); 
+        res.status(500).json({ message: 'Error al crear responsable' }); 
+    }
+    finally { if (connection) connection.end(); }
 });
 app.put('/api/responsables/:id', async (req, res) => {
+    let connection;
     try {
+        connection = await getConnection();
+        const { nombre, cargo } = req.body;
         const { id } = req.params;
-        const datosActualizados = { nombre: req.body.nombre, cargo: req.body.cargo || '' };
-        await responsablesCollection.doc(id).update(datosActualizados);
-        res.status(200).json({ id, ...datosActualizados });
-    } catch (error) { res.status(500).json({ message: "Error al actualizar responsable." }); }
+        // Validar que nombre no sea undefined o null
+        if (!nombre || nombre.trim() === '') {
+            return res.status(400).json({ message: 'El nombre es requerido' });
+        }
+        await connection.execute('UPDATE responsables SET nombre = ?, cargo = ? WHERE id = ?', [nombre, cargo || null, id]);
+        res.status(200).json({ id: parseInt(id, 10), nombre, cargo: cargo || null });
+    } catch(error) { 
+        console.error('Error al actualizar responsable:', error); 
+        res.status(500).json({ message: 'Error al actualizar responsable' }); 
+    }
+    finally { if (connection) connection.end(); }
 });
+app.delete('/api/responsables/:id', genericDelete('responsables'));
 
 // --- INICIO DEL SERVIDOR ---
 app.listen(port, () => {

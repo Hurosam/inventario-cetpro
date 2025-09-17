@@ -46,7 +46,7 @@ function ListaBienes({ bienes, isLoading, onBorrarBien, onEditarBien, filtroTipo
                         <th className="px-3 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Cantidad</th>
                         <th className="px-3 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Situación</th>
                         <th className="px-3 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Estado</th>
-                        {/* ✅ CAMBIO: Nueva columna para Piso */}
+                        <th className="px-3 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Imagen</th>
                         <th className="px-3 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Piso</th>
                         <th className="px-3 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Ubicación</th>
                         <th className="px-3 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Responsable</th>
@@ -76,7 +76,21 @@ function ListaBienes({ bienes, isLoading, onBorrarBien, onEditarBien, filtroTipo
                             <td className="px-3 py-4 whitespace-nowrap text-center">{bien.cantidad}</td>
                             <td className="px-3 py-4 whitespace-nowrap">{bien.situacion}</td>
                             <td className="px-3 py-4 whitespace-nowrap">{formatoEstado(bien.estadoConservacion)}</td>
-                            {/* ✅ CAMBIO: Nueva celda para mostrar el piso */}
+                            <td className="px-3 py-2">
+                                {bien.imageUrl ? (
+                                    <a href={`http://localhost:3001/uploads/${bien.imageUrl}`} target="_blank" rel="noopener noreferrer">
+                                        <img 
+                                            src={`http://localhost:3001/uploads/${bien.imageUrl}`} 
+                                            alt={bien.denominacion}
+                                            className="h-12 w-12 object-cover rounded-md hover:scale-110 transition-transform duration-200"
+                                        />
+                                    </a>
+                                ) : (
+                                    <div className="h-12 w-12 bg-gray-200 dark:bg-gray-700 rounded-md flex items-center justify-center">
+                                        <span className="text-xs text-gray-500">N/A</span>
+                                    </div>
+                                )}
+                            </td>
                             <td className="px-3 py-4 whitespace-nowrap">{bien.piso || '-'}</td>
                             <td className="px-3 py-4 whitespace-nowrap">{bien.ubicacionAsignada || '-'}</td>
                             <td className="px-3 py-4 whitespace-nowrap">{bien.usuarioResponsable || '-'}</td>
